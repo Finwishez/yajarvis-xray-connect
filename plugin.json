@@ -1,7 +1,7 @@
 {
   "id": "xray-connect",
   "name": "Xray Connect",
-  "version": "0.1.2",
+  "version": "0.2.4-beta",
   "api": 1,
   "kind": "rust",
   "main": "xray-connect",
@@ -9,7 +9,7 @@
   "category": "system",
   "icon": "shield",
   "author": "Xray Connect contributors",
-  "description": "Автономный локальный SOCKS5 для стандартных VLESS-профилей на Станции. Для выбранных сервисов через официальный VPN.",
+  "description": "Автономный пул VLESS с переключением проверенных узлов. Не меняет назначения официального VPN.",
   "provides": [],
   "permissions": [
     "network",
@@ -39,6 +39,46 @@
     {
       "id": "erase",
       "label": "Удалить профиль"
+    },
+    {
+      "id": "auto",
+      "label": "Автопереключение"
+    },
+    {
+      "id": "refresh",
+      "label": "Обновить подписки"
+    },
+    {
+      "id": "remove",
+      "label": "Удалить источник"
+    },
+    {
+      "id": "list",
+      "label": "Источники и узлы"
+    },
+    {
+      "id": "prefer",
+      "label": "Выбрать приоритетный узел"
+    },
+    {
+      "id": "hwid",
+      "label": "Импорт HTTPS с HWID"
+    },
+    {
+      "id": "ping-nodes",
+      "label": "Пинг всех узлов"
+    },
+    {
+      "id": "ping-services",
+      "label": "Пинг сервисов"
+    },
+    {
+      "id": "diagnostics",
+      "label": "Статус диагностики"
+    },
+    {
+      "id": "cancel-check",
+      "label": "Прервать проверку"
     }
   ]
 }

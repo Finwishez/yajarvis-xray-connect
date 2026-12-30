@@ -84,9 +84,9 @@ func parse(raw string) (profile, error) {
 	if e != nil {
 		return p, errBad
 	}
-	allow := "|type|security|encryption|sni|fp|pbk|sid|spx|flow|serviceName|authority|mode|host|path|alpn|headerType|allowInsecure|support-x25519mlkem768|"
+	allow := "|type|security|encryption|sni|fp|pbk|sid|spx|flow|serviceName|authority|mode|host|path|alpn|headerType|allowInsecure|support-x25519mlkem768|extra|"
 	for k, v := range q {
-		if !strings.Contains(allow, "|"+k+"|") || strings.Contains(k, "|") || len(v) != 1 || len(v[0]) > 512 || strings.IndexFunc(v[0], unicode.IsControl) >= 0 {
+		if !strings.Contains(allow, "|"+k+"|") || strings.Contains(k, "|") || len(v) != 1 || (k != "extra" && len(v[0]) > 512) || (k == "extra" && len(v[0]) > 3072) || strings.IndexFunc(v[0], unicode.IsControl) >= 0 {
 			return p, errBad
 		}
 	}
@@ -165,6 +165,14 @@ func parse(raw string) (profile, error) {
 			return p, errors.New("Профиль требует настройки X25519MLKEM768, несовместимой с указанным fingerprint")
 		}
 	}
+	if _, ok := q["extra"]; ok {
+		if p.Transport != "splithttp" {
+			return p, errExtra
+		}
+		if _, e := parseXHTTP(p); e != nil {
+			return p, e
+		}
+	}
 	return p, nil
 }
 
@@ -221,7 +229,8 @@ func addresses(ctx context.Context, h string) ([]netip.Addr, error) {
 	}
 	return append(v4, v6...), nil
 }
-func fetch(ctx context.Context, raw string) (string, error) {
+func fetch(ctx context.Context, raw string) (string, error) { return fetchWithID(ctx, raw, "") }
+func fetchWithID(ctx context.Context, raw, id string) (string, error) {
 	u, e := url.Parse(raw)
 	if e != nil || len(raw) > 2048 || u.Scheme != "https" || u.User != nil || !hostOK(u.Hostname()) || u.Fragment != "" {
 		return "", errors.New("Нужна публичная HTTPS-ссылка подписки")
@@ -246,28 +255,50 @@ func fetch(ctx context.Context, raw string) (string, error) {
 	}}
 	defer tr.CloseIdleConnections()
 	client := &http.Client{Timeout: 8 * time.Second, Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	return subscriptionRequest(ctx, client, raw, id)
+}
+
+var errHWIDNeeded = errors.New("Провайдер требует регистрацию устройства HWID")
+var errHWIDLimit = errors.New("Достигнут лимит устройств подписки")
+var errHWIDUnsupported = errors.New("Провайдер не принимает этот клиент или HWID")
+
+func subscriptionRequest(ctx context.Context, client *http.Client, raw, id string) (string, error) {
 	r, e := http.NewRequestWithContext(ctx, "GET", raw, nil)
 	if e != nil {
 		return "", errBad
 	}
-	r.Header.Set("User-Agent", "YaJarvis-Xray-Connect/0.1")
+	r.Header.Set("User-Agent", "XrayConnect/0.2.0-beta")
+	if id != "" {
+		r.Header.Set("x-hwid", id)
+		r.Header.Set("x-device-os", "Linux")
+	}
 	resp, e := client.Do(r)
 	if e != nil {
 		return "", errors.New("Не удалось получить подписку по защищённому соединению")
 	}
 	defer resp.Body.Close()
+	if strings.EqualFold(resp.Header.Get("x-hwid-max-devices-reached"), "true") || strings.EqualFold(resp.Header.Get("x-hwid-limit"), "true") {
+		return "", errHWIDLimit
+	}
+	if strings.EqualFold(resp.Header.Get("x-hwid-not-supported"), "true") {
+		if id == "" {
+			return "", errHWIDNeeded
+		}
+		return "", errHWIDUnsupported
+	}
 	if resp.StatusCode != 200 {
 		return "", errors.New("Провайдер не отдал стандартную подписку (отказ или перенаправление)")
 	}
-	b, e := io.ReadAll(io.LimitReader(resp.Body, 65537))
-	if e != nil || len(b) > 65536 {
+	b, e := io.ReadAll(io.LimitReader(resp.Body, 262145))
+	if e != nil || len(b) > 262144 {
 		return "", errBad
 	}
 	return string(b), nil
 }
-func entries(data string) ([]string, error) {
-	if len(data) > 65536 {
-		return nil, errBad
+func entries(data string) ([]string, error) { rows, _, e := entriesStats(data); return rows, e }
+func entriesStats(data string) ([]string, int, error) {
+	if len(data) > 262144 {
+		return nil, 0, errBad
 	}
 	data = strings.TrimSpace(data)
 	if !strings.Contains(data, "://") {
@@ -280,31 +311,40 @@ func entries(data string) ([]string, error) {
 			}
 		}
 		if e != nil {
-			return nil, errBad
+			return nil, 0, errBad
 		}
 		data = string(dec)
 	}
 	var good []string
 	dummy := false
+	rejected := 0
 	for _, line := range strings.Split(data, "\n") {
 		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
 		if !strings.HasPrefix(line, "vless://") {
+			rejected++
 			continue
 		}
 		if _, e := parse(line); e == nil {
-			good = append(good, line)
-			if len(good) >= 32 {
-				break
+			if len(good) < maxStored {
+				good = append(good, line)
+			} else {
+				rejected++
 			}
-		} else if errors.Is(e, errDummy) {
-			dummy = true
+		} else {
+			rejected++
+			if errors.Is(e, errDummy) {
+				dummy = true
+			}
 		}
 	}
 	if len(good) == 0 {
 		if dummy {
-			return nil, errDummy
+			return nil, rejected, errDummy
 		}
-		return nil, errBad
+		return nil, rejected, errBad
 	}
-	return good, nil
+	return good, rejected, nil
 }

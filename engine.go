@@ -20,7 +20,7 @@ import (
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/grpc"
 	"github.com/xtls/xray-core/transport/internet/reality"
-	"github.com/xtls/xray-core/transport/internet/splithttp"
+
 	"github.com/xtls/xray-core/transport/internet/tcp"
 	"github.com/xtls/xray-core/transport/internet/tls"
 	"github.com/xtls/xray-core/transport/internet/websocket"
@@ -41,7 +41,11 @@ func build(p profile, password string, listenPort uint32) *core.Config {
 	case "websocket":
 		tr = serial.ToTypedMessage(&websocket.Config{Host: q.Get("host"), Path: q.Get("path")})
 	case "splithttp":
-		tr = serial.ToTypedMessage(&splithttp.Config{Host: q.Get("host"), Path: q.Get("path"), Mode: q.Get("mode")})
+		c, e := parseXHTTP(p)
+		if e != nil {
+			panic("validated XHTTP profile invariant")
+		}
+		tr = serial.ToTypedMessage(c)
 	}
 	stream.TransportSettings = []*internet.TransportConfig{{ProtocolName: p.Transport, Settings: tr}}
 	if p.Security == "reality" {

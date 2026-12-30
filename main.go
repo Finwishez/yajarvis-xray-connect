@@ -202,7 +202,14 @@ func (a *app) watch() {
 func prompt(step, kind, label string) obj {
 	return obj{"prompt": obj{"step": step, "type": kind, "label": label}}
 }
-func msg(s string) obj { return obj{"message": s} }
+func boundedText(s string, n int) string {
+	r := []rune(s)
+	if len(r) > n {
+		return string(r[:n-1]) + "…"
+	}
+	return s
+}
+func msg(s string) obj { return obj{"message": boundedText(s, 500)} }
 func (a *app) action(action, step, value string) obj {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -383,10 +390,20 @@ func run(r io.Reader, w io.Writer, a *app) error {
 	}
 }
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "--diagnose-register-stdin" {
+		if e := diagnoseSubscription(os.Stdin, os.Stdout); e != nil {
+			_ = json.NewEncoder(os.Stdout).Encode(obj{"working_nodes": 0, "status": "Проверка не выполнена"})
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) != 1 {
+		os.Exit(2)
+	}
 	runtime.GOMAXPROCS(2)
 	debug.SetMemoryLimit(32 << 20)
 	debug.SetGCPercent(60)
-	if e := run(os.Stdin, os.Stdout, newApp("profile.json")); e != nil {
+	if e := runPool(os.Stdin, os.Stdout, newPool("pool.json")); e != nil {
 		os.Exit(1)
 	}
 }
