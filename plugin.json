@@ -1,0 +1,44 @@
+{
+  "id": "xray-connect",
+  "name": "Xray Connect",
+  "version": "0.1.2",
+  "api": 1,
+  "kind": "rust",
+  "main": "xray-connect",
+  "min_core": "0.11.5",
+  "category": "system",
+  "icon": "shield",
+  "author": "Xray Connect contributors",
+  "description": "Автономный локальный SOCKS5 для стандартных VLESS-профилей на Станции. Для выбранных сервисов через официальный VPN.",
+  "provides": [],
+  "permissions": [
+    "network",
+    "storage"
+  ],
+  "actions": [
+    {
+      "id": "import",
+      "label": "Импорт VLESS / подписки"
+    },
+    {
+      "id": "status",
+      "label": "Статус"
+    },
+    {
+      "id": "connect",
+      "label": "Локальная ссылка"
+    },
+    {
+      "id": "stop",
+      "label": "Остановить"
+    },
+    {
+      "id": "start",
+      "label": "Запустить"
+    },
+    {
+      "id": "erase",
+      "label": "Удалить профиль"
+    }
+  ]
+}
