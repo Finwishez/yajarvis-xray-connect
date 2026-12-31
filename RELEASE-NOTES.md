@@ -1,25 +1,43 @@
-# YaJarvis Xray VPN — VLESS, REALITY & Auto Failover
+# YaJarvis Xray VPN v0.2.6-beta | VLESS + REALITY · Auto Failover
 
-VPN для Яндекс Станции с автоматическим переключением
+Экспериментальная версия для YaJarvis. Community beta, not an official YaJarvis or XTLS product.
 
-Experimental community pre-release / экспериментальное обновление сообщества.
+## RU — Что нового
 
-## RU — Восстановление после сетевых сбоев
-- Сохранена обычная проверка за 2 секунды. При временной сетевой ошибке подтверждённый оператором узел можно дополнительно проверить за 4,5 секунды (не более одной попытки за 10 секунд).
-- Потеря локальной IPv4-сети закрывает выход. При её возвращении сбрасываются старые таймауты и адреса узлов разрешаются заново. Перестроение ограничено, чтобы избежать постоянных перезапусков при нестабильном Wi-Fi.
-- Исправлено лишнее переключение после восстановления медленного, но рабочего маршрута. При недавнем успешном замере разрешена лишь краткая отсрочка закрытия уже активного узла при двойном таймауте, пока проходит проверка. Явный отказ или неверный TLS-сертификат не считаются успехом.
-- Не меняется допуск: свежие 2/2 для нового маршрута, только подтверждённые оператором ID в авто-режиме, никакого прямого fallback. Проверка без ключа не доказывает доступность аккаунта. Оборванная сессия не переносится.
+- **Надёжнее выбор резерва.** При стабильной сети все допущенные резервы получают очередь на проверку. Чтобы заменить исправный маршрут, новый узел должен трижды показать существенное преимущество.
+- **Честный двухсекундный замер.** Медленный TLS больше не отсекается на 1,5 с, если HTTPS успевает завершиться за 2 с. При таймауте показывается время ожидания, а не «0 мс».
+- **Защита от ложных переключений.** Сохранена ограниченная дополнительная проба до 4,5 с при временной сетевой ошибке. Проверяются только допущенные узлы, прямого обхода туннеля нет.
+- **Новое название в каталоге:** YaJarvis Xray VPN (ранее Xray Connect). Совместимо с прежним ID, настройками и допусками; код не менялся после проверки предварительной 0.2.6.
 
-## EN — Recovery from transient network failures
-- Keep the 2-second fast path. Add one bounded 4.5-second recovery probe for an operator-approved candidate when fast checks fail due to a transport/timeout issue; rate-limited to one per 10 seconds.
-- Local IPv4 loss closes the data route. Upon recovery, reset stale health/cooldown and resolve peers again. Rate-limit engine rebuilds on flapping links.
-- Avoid immediately invalidating a slow route that just passed checks. A double timeout on a recently healthy approved route permits only short grace during reserve/recovery validation. Explicit refusal or an invalid TLS certificate never counts as success.
-- Operator trust, strict certificate verification and fresh 2/2 proof for opening a route are unchanged. No direct fallback; interrupted sessions do not migrate. A keyless check cannot prove account access.
+## EN — What's new
 
-## Validation / Проверка
-- 40/40 Go tests, four consecutive simulated local link-loss/reconnect cycles through API1 panel and scheduler, race detector for scheduler recovery, go vet and host executable smoke test.
-- Linux ARM64 / ARMv7 static ELF built with Go 1.26.12. ARM64 installation and basic operation were checked on a speaker; extended outage/reconnect testing on physical hardware and ARMv7 hardware validation are not established. No promise of guaranteed availability or latency.
-- Сохраните локальную приватную копию данных и установите ZIP для своей архитектуры поверх установленного плагина. Проверьте штатные авторизованные тесты нужных сервисов. Для отката используйте предыдущий архив той же архитектуры. Не удаляйте данные.
-- Back up local settings privately, update in place using the matching architecture and verify actual authenticated service calls. Restore the previous same-architecture package to roll back without clearing plugin data.
+- **Fair reserve rotation.** On a stable network each eligible reserve is revisited. A healthy route is replaced only after the same challenger wins three consecutive comparisons by a material margin; failures do not need to wait for three samples.
+- **One two-second end-to-end budget.** TLS is no longer cut short by an earlier 1.5s stage limit. Timeout diagnostics report elapsed time, not a misleading zero.
+- **Stable recovery.** The rate-limited 4.5s transient-failure check remains. Automatic mode still requires individually approved nodes and fail-closed routing, without direct fallback.
+- **New catalog name:** YaJarvis Xray VPN (formerly Xray Connect), preserving plugin ID, storage, permissions and approvals. The binaries are identical to the initially tested 0.2.6 build.
 
-Assets: jarvis-plugin-arm64.zip, jarvis-plugin-armv7.zip, corresponding-source.tar.gz, SHA256SUMS.txt. Verify checksums. The plugin is a community project, not an official YaJarvis or XTLS product.
+## Проверка / Validation
+
+- 43 synthetic Go tests (including the opt-in memory test), targeted race detector, go vet and a real framed-API1 subprocess smoke test. Both Linux ARM64 and ARMv7 packages were built with Go 1.26.12.
+- **31.12.2026, Station Lite 2 (ARM64):** активный gRPC-маршрут прошёл штатные проверки Gemini 670 мс / YouTube 298 мс. Авто-режим включён, 21 сохранённый узел, 2 допущены. Резерв показал Gemini 1132 мс / таймаут YouTube 2001 мс во внутренней проверке.
+- **31 Dec 2026, Station Lite 2 (ARM64):** the initially tested build passed stock checks on the active gRPC route: Gemini 670 ms / YouTube 298 ms. Auto mode enabled, 21 stored and two approved nodes. A reserve returned Gemini 1132 ms / YouTube timeout 2001 ms in an internal check.
+- These are one-time observations. Actual provider-outage failover, prolonged use, power-cycle recovery and physical ARMv7 operation have not been established for this release. Neither TCP ping nor service HTTPS delay is equivalent to voice response latency. Internal keyless HTTPS checks do not prove account or region access.
+
+## Обновление / Upgrade
+
+1. Сохраните локальный приватный бэкап, проверьте свободные память/место и контрольную сумму ZIP для архитектуры колонки.
+2. Установите поверх Xray Connect, не удаляя данные и штатный VPN YaJarvis.
+3. Проверьте авторизованные тесты нужных сервисов. Для отката восстановите предыдущий ZIP той же архитектуры; при необходимости сначала верните прежний профиль в штатном VPN.
+
+Back up your settings privately and verify disk/memory and the checksum of the ZIP for your speaker architecture. Update over the existing Xray Connect without deleting data or the stock YaJarvis VPN. Verify actual authenticated service tests; use the previous same-architecture package to roll back.
+
+## Assets
+
+| File | Purpose |
+|---|---|
+| jarvis-plugin-arm64.zip | Linux ARM64 speaker |
+| jarvis-plugin-armv7.zip | Linux ARMv7 speaker |
+| corresponding-source.tar.gz | Complete buildable source and licenses |
+| SHA256SUMS | Checksums |
+
+Choose one installable archive. Your provider subscription and credentials are not included. Do not share links or private backups. See README.md, BETA-QA.md and SECURITY.md for setup and limitations.

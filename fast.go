@@ -24,6 +24,11 @@ const fastFresh = 2 * time.Minute
 const rankFresh = 30 * time.Minute
 const healthyHold = 5 * time.Minute
 
+// Seven standbys at one probe per 20s (30s when idle) exceed fastFresh.
+// Retain a bounded history for switch hysteresis only; never use it to
+// validate or rank a route as fresh.
+const standbyStreakGap = 5 * time.Minute
+
 type rankedNode struct {
 	ID    string `json:"id"`
 	TCPms int64  `json:"tcp_ms"`
@@ -39,7 +44,8 @@ type latency struct {
 	good    int
 	ms      int64
 	at      time.Time
-	streak  int
+	streak  int // consecutive material wins over the same active route
+	against string
 	gemini  probeResult
 	youtube probeResult
 }
@@ -313,11 +319,7 @@ func measureWithin(ctx context.Context, idx int, password string, budget time.Du
 	r := latency{at: time.Now()}
 	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
-	stageBudget := 1500 * time.Millisecond
-	if budget > attemptDeadline {
-		stageBudget = budget
-	}
-	d, e := proxy.SOCKS5("tcp", fmt.Sprintf("127.0.0.1:%d", probePort+idx), &proxy.Auth{User: "jarvis", Password: password}, &net.Dialer{Timeout: stageBudget})
+	d, e := proxy.SOCKS5("tcp", fmt.Sprintf("127.0.0.1:%d", probePort+idx), &proxy.Auth{User: "jarvis", Password: password}, &net.Dialer{Timeout: budget})
 	if e != nil {
 		return r
 	}
@@ -325,10 +327,16 @@ func measureWithin(ctx context.Context, idx int, password string, budget time.Du
 	if !ok {
 		return r
 	}
-	tr := &http.Transport{DialContext: cd.DialContext, DisableKeepAlives: true, TLSHandshakeTimeout: stageBudget, MaxResponseHeaderBytes: 16384}
+	tr := probeTransport(cd.DialContext, budget)
 	defer tr.CloseIdleConnections()
 	client := &http.Client{Transport: tr, Timeout: budget, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	return probePairWithin(ctx, budget, client, "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1", "https://www.youtube.com/generate_204", "https://www.youtube.com/")
+}
+func probeTransport(dial func(context.Context, string, string) (net.Conn, error), budget time.Duration) *http.Transport {
+	// The parent context imposes one end-to-end ceiling across SOCKS, TLS,
+	// headers, body and optional fallback. A shorter TLS-only timeout rejects
+	// healthy peers that genuinely finish inside that same ceiling.
+	return &http.Transport{DialContext: dial, DisableKeepAlives: true, TLSHandshakeTimeout: budget, MaxResponseHeaderBytes: 16384}
 }
 func probePair(ctx context.Context, client *http.Client, geminiURL, youtubeURL string, youtubeFallback ...string) latency {
 	return probePairWithin(ctx, attemptDeadline, client, geminiURL, youtubeURL, youtubeFallback...)
@@ -378,6 +386,14 @@ func probePairWithin(ctx context.Context, budget time.Duration, client *http.Cli
 				case s := <-ch:
 					save(s)
 				default:
+					// Cancellation and worker replies race. Preserve the observed
+					// wait for any missing result rather than displaying 0 ms.
+					elapsed := time.Since(r.at).Milliseconds()
+					for _, p := range []*probeResult{&r.gemini, &r.youtube} {
+						if p.ms == 0 && p.code == 0 && p.result == "таймаут" {
+							p.ms = elapsed
+						}
+					}
 					if r.good > 0 {
 						r.ms /= int64(r.good)
 					}
@@ -476,12 +492,8 @@ func (a *poolApp) recordFast(i int, v latency) {
 	}
 	id := a.nodes[i].ID
 	old := a.fastMetrics[id]
-	if v.good == 2 {
-		v.streak = 1
-		if old.good == 2 && v.at.Sub(old.at) >= 0 && v.at.Sub(old.at) < fastFresh {
-			v.streak = old.streak + 1
-			v.ms = (v.ms + old.ms*2) / 3
-		}
+	if gap := v.at.Sub(old.at); v.good == 2 && old.good == 2 && gap >= 0 && gap < fastFresh {
+		v.ms = (v.ms + old.ms*2) / 3
 	}
 	a.fastMetrics[id] = v
 	a.recordProbeReport(id, v)
@@ -726,16 +738,33 @@ func (a *poolApp) fastCycle() {
 		if len(order) == 0 {
 			return
 		}
-		idx := order[a.standbyCursor%len(order)]
-		a.standbyCursor++
-		b, ok := a.runFastAttempt(gen, idx, pass)
+		// fastOrder is re-sorted after each HTTPS observation: walking a
+		// numeric cursor through it can starve peers. Choose the least recently
+		// sampled eligible standby, keeping rank as the tie-break only.
+		idx := order[0]
+		for _, j := range order[1:] {
+			if a.health[j].checked.Before(a.health[idx].checked) {
+				idx = j
+			}
+		}
+		id, currentID := a.nodes[idx].ID, a.nodes[active].ID
+		priorStandby := a.fastMetrics[id]
+		sample, ok := a.runFastAttempt(gen, idx, pass)
 		if !ok {
 			return
 		}
-		b = a.fastMetrics[a.nodes[idx].ID]
-		cur := a.fastMetrics[a.nodes[active].ID]
-		if b.good == 2 && b.streak >= 3 && now.Sub(a.lastSwitch) >= healthyHold && b.ms*100 < cur.ms*65 && cur.ms-b.ms >= 80 {
-			a.choose(idx)
+		b, cur := a.fastMetrics[id], a.fastMetrics[currentID]
+		significant := func(ms int64) bool { return ms*100 < cur.ms*65 && cur.ms-ms >= 80 }
+		if b.good == 2 && significant(sample.ms) && significant(b.ms) {
+			b.against, b.streak = currentID, 1
+			gap := b.at.Sub(priorStandby.at)
+			if priorStandby.against == currentID && priorStandby.streak > 0 && !priorStandby.at.Before(a.lastSwitch) && gap >= 0 && gap < standbyStreakGap {
+				b.streak = priorStandby.streak + 1
+			}
+			a.fastMetrics[id] = b
+			if b.streak >= 3 && now.Sub(a.lastSwitch) >= healthyHold {
+				a.choose(idx)
+			}
 		}
 		return
 	}

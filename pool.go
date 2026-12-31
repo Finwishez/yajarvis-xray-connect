@@ -380,7 +380,6 @@ type poolApp struct {
 	trustExpiry     time.Time
 	rankCancel      context.CancelFunc
 	lastStandby     time.Time
-	standbyCursor   int
 	lastFast        time.Time
 	manualPreferred string
 	diag            diagnosticState

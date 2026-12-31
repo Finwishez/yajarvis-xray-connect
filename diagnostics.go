@@ -430,7 +430,7 @@ func (a *poolApp) groupPage(g group, page int) obj {
 	if end < len(g.Nodes) {
 		opts = append(opts, obj{"label": "Следующая страница →", "value": fmt.Sprintf("page:%s:%d", g.ID, page+1)})
 	}
-	return obj{"prompt": obj{"step": "node", "type": "select", "label": fmt.Sprintf("Узлы %d–%d из %d · TCP RTT", start+1, end, len(g.Nodes)), "options": opts}}
+	return obj{"prompt": obj{"step": "node", "type": "select", "label": fmt.Sprintf("Узлы %d–%d из %d · TCP до узла, HTTPS через узел", start+1, end, len(g.Nodes)), "options": opts}}
 }
 func (a *poolApp) navigatePage(value string) (obj, bool) {
 	if !strings.HasPrefix(value, "page:") {
