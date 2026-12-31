@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"github.com/xtls/xray-core/core"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -307,5 +308,336 @@ func TestYouTubeFallback(t *testing.T) {
 		if r.good != p.good || r.youtube.code != p.code || r.gemini.code != 403 {
 			t.Fatal(r)
 		}
+	}
+}
+
+// Regression fixtures use only local test profiles; a good keyless result is not operator trust.
+func recoverFixture(t *testing.T, count int) *poolApp {
+	t.Helper()
+	a := fakeApp(t)
+	s := poolState{Auto: true, Enabled: true, Strict: true, Trust: map[string]string{}, Groups: []group{{ID: "g"}}}
+	for i := 0; i < count; i++ {
+		raw := rawNode(i)
+		s.Groups[0].Nodes = append(s.Groups[0].Nodes, raw)
+		s.Trust[nodeID(raw)] = "confirmed"
+	}
+	if e := a.apply(s); e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(a.halt)
+	return a
+}
+func timeoutPair() latency {
+	return latency{gemini: probeResult{result: "таймаут"}, youtube: probeResult{result: "таймаут"}}
+}
+func slowContext(ctx context.Context) bool {
+	d, ok := ctx.Deadline()
+	return ok && time.Until(d) > attemptDeadline
+}
+
+func TestRecoveryColdAfterSlowTLS(t *testing.T) {
+	a := recoverFixture(t, 2)
+	slow := 0
+	fast := 0
+	a.fastProbe = func(ctx context.Context, i int, _ string) latency {
+		if a.router.selected.Load() != 0 {
+			t.Fatal("data opened before fresh 2/2")
+		}
+		if !slowContext(ctx) {
+			fast++
+			return timeoutPair()
+		}
+		slow++
+		d, _ := ctx.Deadline()
+		if time.Until(d) > rescueDeadline || time.Until(d) < 4*time.Second {
+			t.Fatal("unexpected rescue budget")
+		}
+		return latency{good: 2, ms: 2400}
+	}
+	a.fastCycle()
+	if slow != 1 || fast != 2 || a.active < 0 {
+		t.Fatal("slow recovery", slow, fast, a.active)
+	}
+}
+
+func TestRecoveryConfirmedGraceAndHardFailure(t *testing.T) {
+	a := recoverFixture(t, 2)
+	a.fastProbe = func(_ context.Context, i int, _ string) latency { return latency{good: 2, ms: int64(i + 1)} }
+	a.fastCycle()
+	if a.active != 0 {
+		t.Fatal("fixture")
+	}
+	slow := 0
+	a.fastProbe = func(ctx context.Context, i int, _ string) latency {
+		if a.router.selected.Load() != 1 {
+			t.Fatal("single timeout interrupted known working route")
+		}
+		if !slowContext(ctx) {
+			return timeoutPair()
+		}
+		slow++
+		if i != 0 {
+			t.Fatal("wrong grace target")
+		}
+		return latency{good: 2, ms: 2200}
+	}
+	a.fastCycle()
+	if a.active != 0 || slow != 1 {
+		t.Fatal(a.active, slow)
+	}
+	// Denial, even with working YouTube, must immediately close the data route;
+	// a successful speed test on an unconfirmed candidate cannot change this.
+	a.s.Trust[a.nodes[1].ID] = "rejected"
+	a.clock = func() time.Time { return time.Now().Add(31 * time.Second) }
+	a.fastProbe = func(ctx context.Context, i int, _ string) latency {
+		if slowContext(ctx) || i != 0 {
+			t.Fatal("tried denied or untrusted route")
+		}
+		return latency{good: 1, gemini: probeResult{code: 403, result: "региональный отказ"}, youtube: probeResult{ok: true, code: 204}}
+	}
+	a.fastCycle()
+	if a.active != -1 || a.router.selected.Load() != 0 {
+		t.Fatal("explicit denial left route open")
+	}
+}
+func TestRecoveryNeedsTwoAndRegardsStop(t *testing.T) {
+	for _, stop := range []bool{false, true} {
+		a := recoverFixture(t, 1)
+		a.fastProbe = func(_ context.Context, i int, _ string) latency { return latency{good: 2, ms: 5} }
+		a.fastCycle()
+		a.fastProbe = func(ctx context.Context, i int, _ string) latency {
+			if !slowContext(ctx) {
+				return timeoutPair()
+			}
+			if stop {
+				a.panel("stop", "", "")
+				return latency{good: 2, ms: 1}
+			}
+			return latency{good: 1, gemini: probeResult{result: "таймаут"}, youtube: probeResult{ok: true, code: 204}}
+		}
+		a.fastCycle()
+		if a.active != -1 || (a.router != nil && a.router.selected.Load() != 0) {
+			t.Fatal("stale or partial validation re-opened data")
+		}
+	}
+}
+func TestRecoveryRoundRobinAndRateLimit(t *testing.T) {
+	a := recoverFixture(t, 3)
+	now := time.Now()
+	a.clock = func() time.Time { return now }
+	a.s.Trust[a.nodes[0].ID] = "rejected"
+	slow := []int{}
+	a.fastProbe = func(ctx context.Context, i int, _ string) latency {
+		if i == 0 {
+			t.Fatal("probed rejected node")
+		}
+		if slowContext(ctx) {
+			slow = append(slow, i)
+			if i == 2 {
+				return latency{good: 2, ms: 2800}
+			}
+		}
+		return timeoutPair()
+	}
+	a.fastCycle()
+	if a.active >= 0 || len(slow) != 1 {
+		t.Fatal(a.active, slow)
+	}
+	now = now.Add(5 * time.Second)
+	a.fastCycle()
+	if len(slow) != 1 {
+		t.Fatal("rescue flood")
+	}
+	now = now.Add(6 * time.Second)
+	a.fastCycle()
+	if a.active != 2 || fmt.Sprint(slow) != "[1 2]" {
+		t.Fatal("no rotation", a.active, slow)
+	}
+}
+
+func TestRecoveryLinkRevalidatesAndResolvesOnce(t *testing.T) {
+	a := recoverFixture(t, 2)
+	now := time.Now()
+	a.clock = func() time.Time { return now }
+	online := true
+	a.online = func() bool { return online }
+	original := a.router
+	starts := 0
+	a.starter = func(nodes []candidate, main, probe string) (*core.Instance, *poolRouter, error) {
+		starts++
+		if original.selected.Load() != 0 {
+			t.Fatal("old data path still open")
+		}
+		return nil, &poolRouter{}, nil
+	}
+	a.fastProbe = func(_ context.Context, i int, _ string) latency {
+		if starts != 0 && a.active != -1 {
+			t.Fatal("opened before fresh results")
+		}
+		return latency{good: 2, ms: int64(i + 1)}
+	}
+	a.fastCycle()
+	if a.active != 0 {
+		t.Fatal("fixture")
+	}
+	pw := a.s.Password
+	a.health[1].retry = now.Add(30 * time.Second)
+	a.nextRescue = now.Add(time.Hour)
+	online = false
+	a.fastCycle()
+	if !a.linkDown || a.active >= 0 || original.selected.Load() != 0 || len(a.s.Verified) > 0 || len(a.fastMetrics) > 0 || !a.health[1].retry.IsZero() {
+		t.Fatal("stale link state retained")
+	}
+	online = true
+	a.fastCycle()
+	if starts != 1 || a.active != 0 || a.s.Password != pw || len(a.s.Trust) != 2 || a.linkDown {
+		t.Fatal(starts, a.active, "configuration lost")
+	}
+	online = false
+	a.fastCycle()
+	online = true
+	now = now.Add(2 * time.Second)
+	a.fastCycle()
+	if starts != 1 || a.active >= 0 {
+		t.Fatal("flap rebind/selected too soon")
+	}
+	now = now.Add(10 * time.Second)
+	a.fastCycle()
+	if starts != 2 || a.active != 0 {
+		t.Fatal(starts, a.active)
+	}
+}
+func TestRecoveryActualDelayedHTTPSAndBadCert(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(2150 * time.Millisecond):
+		}
+		if r.URL.Path == "/g" {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"models":[]}`)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	run := func(budget time.Duration, client *http.Client) latency {
+		return probePairWithin(context.Background(), budget, client, server.URL+"/g", server.URL+"/y", server.URL+"/fallback")
+	}
+	if v := run(attemptDeadline, server.Client()); v.good != 0 {
+		t.Fatal("2s unexpectedly accepted", v)
+	}
+	if v := run(rescueDeadline, server.Client()); v.good != 2 {
+		t.Fatal("extended HTTPS proof failed", v)
+	}
+	if v := run(rescueDeadline, &http.Client{}); v.good != 0 {
+		t.Fatal("untrusted TLS cert accepted")
+	}
+}
+
+func TestRecoveryCertificateFailureOnActive(t *testing.T) {
+	a := recoverFixture(t, 1)
+	a.fastProbe = func(context.Context, int, string) latency { return latency{good: 2, ms: 25} }
+	a.fastCycle()
+	bad := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer bad.Close()
+	_, err := (&http.Client{}).Get(bad.URL)
+	if err == nil {
+		t.Fatal("untrusted cert accepted")
+	}
+	failure := probeError(context.Background(), err)
+	if failure != "сертификат TLS отклонён" {
+		t.Fatal("certificate status not distinguished", failure)
+	}
+	a.fastProbe = func(ctx context.Context, _ int, _ string) latency {
+		if slowContext(ctx) {
+			t.Fatal("certificate refusal retried as latency")
+		}
+		return latency{good: 1, gemini: probeResult{result: failure}, youtube: probeResult{ok: true, code: 204}}
+	}
+	a.fastCycle()
+	if a.active >= 0 || a.router.selected.Load() != 0 {
+		t.Fatal("active route remained after invalid certificate")
+	}
+}
+
+// Exercise the speaker's actual framed API and scheduler, not just fastCycle.
+// Only the local link, engine, and upstream transport are replaced with fixtures.
+func TestRecoveryThroughPanelAndWatchdog(t *testing.T) {
+	a := fakeApp(t)
+	var up atomic.Bool
+	up.Store(true)
+	a.online = up.Load
+	raw := rawNode(0)
+	id := nodeID(raw)
+	a.s = poolState{Auto: true, Strict: true, Enabled: true, Password: strings.Repeat("x", 32), Trust: map[string]string{id: "confirmed"}, Groups: []group{{ID: "g", Nodes: []string{raw}}}, RankedAt: time.Now().Unix(), Ranking: []rankedNode{{ID: id, OK: true, TCPms: 10}}}
+	var rescueRuns, starts atomic.Int32
+	a.starter = func([]candidate, string, string) (*core.Instance, *poolRouter, error) {
+		starts.Add(1)
+		return nil, &poolRouter{}, nil
+	}
+	a.tcpMeasure = func(context.Context, profile) tcpResult { return tcpResult{ok: true, ms: 10} }
+	a.fastProbe = func(ctx context.Context, _ int, _ string) latency {
+		if slowContext(ctx) {
+			rescueRuns.Add(1)
+			return latency{good: 2, ms: 2100, gemini: probeResult{ok: true, code: 200, result: "модели"}, youtube: probeResult{ok: true, code: 204, result: "generate_204"}}
+		}
+		return timeoutPair()
+	}
+	input, send := io.Pipe()
+	recv, output := io.Pipe()
+	done := make(chan error, 1)
+	go func() { e := runPool(input, output, a); output.Close(); done <- e }()
+	defer func() {
+		send.Close()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("API did not stop")
+		}
+		recv.Close()
+	}()
+	rpc := func(v obj) string {
+		t.Helper()
+		if e := writeFrame(send, v); e != nil {
+			t.Fatal(e)
+		}
+		b, e := readFrame(recv)
+		if e != nil {
+			t.Fatal(e)
+		}
+		return string(b)
+	}
+	rpc(obj{"method": "init", "params": obj{"api": 1}})
+	status := func() string { return rpc(obj{"method": "panel.action", "params": obj{"action": "status"}}) }
+	wait := func(needle string) {
+		t.Helper()
+		end := time.Now().Add(5 * time.Second)
+		last := ""
+		for time.Now().Before(end) {
+			last = status()
+			if strings.Contains(last, needle) {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Fatalf("expected %q in panel, got %q", needle, last)
+	}
+	wait("Активный " + id[:8])
+	before := starts.Load()
+	up.Store(false)
+	wait("Нет локальной IPv4")
+	if strings.Contains(status(), "Активный "+id[:8]) {
+		t.Fatal("data path still available")
+	}
+	up.Store(true)
+	wait("Активный " + id[:8])
+	if starts.Load() <= before || rescueRuns.Load() < 2 {
+		t.Fatal("missing fresh engine/proof on restored link", starts.Load(), rescueRuns.Load())
+	}
+	rpc(obj{"method": "panel.action", "params": obj{"action": "stop"}})
+	if strings.Contains(status(), "Активный "+id[:8]) {
+		t.Fatal("explicit Stop not respected")
 	}
 }

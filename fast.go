@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,8 @@ import (
 )
 
 const attemptDeadline = 2 * time.Second
+const rescueDeadline = 4500 * time.Millisecond
+const rescueInterval = 10 * time.Second
 const fastFresh = 2 * time.Minute
 const rankFresh = 30 * time.Minute
 const healthyHold = 5 * time.Minute
@@ -293,6 +296,10 @@ func classifyYouTube(code int, ct string, body []byte) probeResult {
 	return r
 }
 func probeError(ctx context.Context, e error) string {
+	var certificateErr *tls.CertificateVerificationError
+	if errors.As(e, &certificateErr) {
+		return "сертификат TLS отклонён"
+	}
 	var ne net.Error
 	if ctx.Err() != nil || errors.Is(e, context.DeadlineExceeded) || (errors.As(e, &ne) && ne.Timeout()) {
 		return "таймаут"
@@ -300,10 +307,17 @@ func probeError(ctx context.Context, e error) string {
 	return "сбой сети/TLS"
 }
 func measureFast(ctx context.Context, idx int, password string) latency {
+	return measureWithin(ctx, idx, password, attemptDeadline)
+}
+func measureWithin(ctx context.Context, idx int, password string, budget time.Duration) latency {
 	r := latency{at: time.Now()}
-	ctx, cancel := context.WithTimeout(ctx, attemptDeadline)
+	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
-	d, e := proxy.SOCKS5("tcp", fmt.Sprintf("127.0.0.1:%d", probePort+idx), &proxy.Auth{User: "jarvis", Password: password}, &net.Dialer{Timeout: 1500 * time.Millisecond})
+	stageBudget := 1500 * time.Millisecond
+	if budget > attemptDeadline {
+		stageBudget = budget
+	}
+	d, e := proxy.SOCKS5("tcp", fmt.Sprintf("127.0.0.1:%d", probePort+idx), &proxy.Auth{User: "jarvis", Password: password}, &net.Dialer{Timeout: stageBudget})
 	if e != nil {
 		return r
 	}
@@ -311,14 +325,17 @@ func measureFast(ctx context.Context, idx int, password string) latency {
 	if !ok {
 		return r
 	}
-	tr := &http.Transport{DialContext: cd.DialContext, DisableKeepAlives: true, TLSHandshakeTimeout: 1500 * time.Millisecond, MaxResponseHeaderBytes: 16384}
+	tr := &http.Transport{DialContext: cd.DialContext, DisableKeepAlives: true, TLSHandshakeTimeout: stageBudget, MaxResponseHeaderBytes: 16384}
 	defer tr.CloseIdleConnections()
-	client := &http.Client{Transport: tr, Timeout: attemptDeadline, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	return probePair(ctx, client, "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1", "https://www.youtube.com/generate_204", "https://www.youtube.com/")
+	client := &http.Client{Transport: tr, Timeout: budget, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	return probePairWithin(ctx, budget, client, "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1", "https://www.youtube.com/generate_204", "https://www.youtube.com/")
 }
 func probePair(ctx context.Context, client *http.Client, geminiURL, youtubeURL string, youtubeFallback ...string) latency {
+	return probePairWithin(ctx, attemptDeadline, client, geminiURL, youtubeURL, youtubeFallback...)
+}
+func probePairWithin(ctx context.Context, budget time.Duration, client *http.Client, geminiURL, youtubeURL string, youtubeFallback ...string) latency {
 	r := latency{at: time.Now(), gemini: probeResult{result: "таймаут"}, youtube: probeResult{result: "таймаут"}}
-	ctx, cancel := context.WithTimeout(ctx, attemptDeadline)
+	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	type sample struct {
 		gemini bool
@@ -334,7 +351,7 @@ func probePair(ctx context.Context, client *http.Client, geminiURL, youtubeURL s
 			res := probeResult{result: "сбой сети/TLS"}
 			defer func() { res.ms = time.Since(start).Milliseconds(); ch <- sample{g, res} }()
 			res = probeEndpoint(ctx, client, u, g, !g && len(youtubeFallback) > 0)
-			if !g && !res.ok && len(youtubeFallback) > 0 && ctx.Err() == nil {
+			if !g && !res.ok && res.result != "сертификат TLS отклонён" && len(youtubeFallback) > 0 && ctx.Err() == nil {
 				res = probeEndpoint(ctx, client, youtubeFallback[0], false, false)
 			}
 
@@ -488,21 +505,100 @@ func (a *poolApp) recordFast(i int, v latency) {
 	}
 }
 func (a *poolApp) runFastAttempt(gen uint64, idx int, pass string) (latency, bool) {
-	a.mu.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), attemptDeadline)
+	return a.runAttempt(gen, idx, pass, attemptDeadline)
+}
+func (a *poolApp) runAttempt(gen uint64, idx int, pass string, budget time.Duration) (latency, bool) {
 	run := a.fastProbe
+	a.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
+	var v latency
 	if run == nil {
-		run = measureFast
+		v = measureWithin(ctx, idx, pass, budget)
+	} else {
+		v = run(ctx, idx, pass)
 	}
-	v := run(ctx, idx, pass)
 	cancel()
 	a.mu.Lock()
-	if gen != a.generation || a.router == nil || !a.online() || stopped(a.done) {
+	if !a.online() {
+		a.markLinkDown()
+		return latency{}, false
+	}
+	if gen != a.generation || a.router == nil || stopped(a.done) {
 		return latency{}, false
 	}
 	v.at = a.clock()
 	a.recordFast(idx, v)
 	return v, true
+}
+
+// Slow recovery never grants trust. A valid HTTP response that explicitly
+// denies access is not a "slow" response; only transport/timeout failures qualify.
+func (v latency) softFailure() bool {
+	if v.good == 2 {
+		return false
+	}
+	for _, p := range []probeResult{v.gemini, v.youtube} {
+		if !p.ok && (p.code != 0 || (p.result != "таймаут" && p.result != "сбой сети/TLS")) {
+			return false
+		}
+	}
+	return true
+}
+func (v latency) doubleTimeout() bool {
+	return v.good == 0 && v.gemini.code == 0 && v.youtube.code == 0 && v.gemini.result == "таймаут" && v.youtube.result == "таймаут"
+}
+func (a *poolApp) allowRescue(i int) bool {
+	if i < 0 || i >= len(a.nodes) || a.s.Trust[a.nodes[i].ID] != "confirmed" {
+		return false
+	}
+	v := a.fastMetrics[a.nodes[i].ID]
+	age := a.clock().Sub(v.at)
+	return age >= 0 && age < time.Minute && v.softFailure()
+}
+
+// At most ONE extended check per cycle. Retry candidates round-robin, not only
+// the fastest TCP endpoint. A previous 2/2 on this link permits narrowly
+// bounded grace for a double TIMEOUT only. No new or revoked route is opened.
+func (a *poolApp) rescue(gen uint64, pass string, grace int) bool {
+	idx := -1
+	if !a.clock().Before(a.nextRescue) {
+		if grace >= 0 && grace == a.active && a.allowRescue(grace) {
+			idx = grace
+		} else {
+			list := a.orderedSlots()
+			for k := range list {
+				at := (a.rescueCursor + k) % len(list)
+				i := list[at]
+				if a.allowRescue(i) {
+					idx = i
+					a.rescueCursor = (at + 1) % len(list)
+					break
+				}
+			}
+		}
+	}
+	if a.active >= 0 && (idx != a.active || grace != a.active) {
+		a.choose(-1)
+	}
+	if idx < 0 {
+		return false
+	}
+	a.nextRescue = a.clock().Add(rescueInterval)
+	a.status = "Повторная HTTPS-проверка с увеличенным таймаутом"
+	v, ok := a.runAttempt(gen, idx, pass, rescueDeadline)
+	if !ok {
+		return true
+	} // owner/stop/link change owns new state
+	if v.good == 2 && a.s.Trust[a.nodes[idx].ID] == "confirmed" {
+		a.choose(idx)
+		a.lastRescuedID = a.nodes[idx].ID
+		a.lastFast = a.clock()
+		return true
+	}
+	if a.active >= 0 {
+		a.choose(-1)
+	}
+	return false
 }
 func (a *poolApp) rotateFailedBatch() {
 	if !a.s.Auto || a.active >= 0 || a.pendingRefresh || a.rankCancel != nil || !a.online() || !a.s.rankingValid(a.clock()) || len(a.s.Ranking) <= maxNodes || a.clock().Before(a.nextBatchAt) {
@@ -544,7 +640,10 @@ func (a *poolApp) fastCycle() {
 		return
 	}
 	if !a.online() {
-		a.status = "Нет локальной IPv4-сети; переключение приостановлено"
+		a.markLinkDown()
+		return
+	}
+	if !a.recoverLink() {
 		return
 	}
 	gen, pass, now := a.generation, a.probePass, a.clock()
@@ -556,22 +655,45 @@ func (a *poolApp) fastCycle() {
 		active = -1
 	}
 	if active >= 0 {
+		// A queued wake from rebuilding the engine must not immediately invalidate
+		// a just-proven slow route and then prohibit its only suitable recheck by
+		// the rescue rate limit. Only fresh 2/2 on this exact active ID qualifies.
+		if a.lastRescuedID == a.nodes[active].ID && now.Before(a.nextRescue) && a.fastMetrics[a.lastRescuedID].good == 2 {
+			return
+		}
 		// Keep background load small: when no user connections for a minute,
 		// probe every 30s instead of every 5s. New request activity restores fast polling.
 		lastUse := a.router.lastUse.Load()
 		if lastUse == 0 || now.Sub(time.Unix(lastUse, 0)) > time.Minute {
-			if !a.lastFast.IsZero() && now.Sub(a.lastFast) < 30*time.Second {
+			if !a.lastFast.IsZero() && a.fastMetrics[a.nodes[active].ID].good == 2 && now.Sub(a.lastFast) < 30*time.Second {
 				return
 			}
 		}
 		a.lastFast = now
+		prior := a.fastMetrics[a.nodes[active].ID]
 		v, ok := a.runFastAttempt(gen, active, pass)
 		if !ok {
 			return
 		}
-		if v.good == 0 {
-			a.choose(-1)
-			for _, i := range a.fastOrder(active, a.clock()) {
+		// Fail closed on a protocol/policy refusal even if the other target worked.
+		hard := func(p probeResult) bool {
+			return !p.ok && (p.code != 0 || p.result == "сертификат TLS отклонён")
+		}
+		hardPartial := v.good == 1 && (hard(v.gemini) || hard(v.youtube))
+		if v.good == 0 || hardPartial || (v.good == 1 && a.health[active].partial >= 2) {
+			grace := -1
+			age := a.clock().Sub(prior.at)
+			if prior.good == 2 && age >= 0 && age < fastFresh && a.s.Trust[a.nodes[active].ID] == "confirmed" && v.doubleTimeout() {
+				grace = active
+			} else {
+				a.choose(-1)
+			}
+			for n, i := range a.fastOrder(active, a.clock()) {
+				// Do not retain an uncertain route through a long series of reserve probes.
+				if n > 0 && grace >= 0 {
+					a.choose(-1)
+					grace = -1
+				}
 				v, ok = a.runFastAttempt(gen, i, pass)
 				if !ok {
 					return
@@ -581,24 +703,16 @@ func (a *poolApp) fastCycle() {
 					return
 				}
 			}
+			if a.rescue(gen, pass, grace) {
+				return
+			}
 			a.status = "Все проверенные кандидаты недоступны; выход закрыт"
 			a.rotateFailedBatch()
 			return
 		}
 		if v.good == 1 {
 			a.status = "Активный узел отвечает частично (HTTPS 1/2); сохраняем маршрут"
-			if a.health[active].partial >= 2 {
-				for _, i := range a.fastOrder(active, a.clock()) {
-					v, ok = a.runFastAttempt(gen, i, pass)
-					if !ok {
-						return
-					}
-					if v.good == 2 {
-						a.choose(i)
-						return
-					}
-				}
-			}
+
 			return
 		}
 		a.status = fmt.Sprintf("Проверен узел %d/%d (%s)", active+1, len(a.nodes), a.nodes[active].P.Transport)
@@ -650,6 +764,9 @@ func (a *poolApp) fastCycle() {
 				return
 			}
 		}
+		if a.rescue(gen, pass, -1) {
+			return
+		}
 		a.status = "Все проверенные кандидаты недоступны; выход закрыт"
 		a.rotateFailedBatch()
 		return
@@ -671,6 +788,9 @@ func (a *poolApp) fastCycle() {
 	if best >= 0 {
 		a.choose(best)
 	} else {
+		if a.rescue(gen, pass, -1) {
+			return
+		}
 		a.status = "Нет подтверждённого доступного узла; выход закрыт"
 		a.rotateFailedBatch()
 	}

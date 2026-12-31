@@ -1,7 +1,7 @@
 {
   "id": "xray-connect",
   "name": "Xray Connect",
-  "version": "0.2.4-beta",
+  "version": "0.2.5-beta",
   "api": 1,
   "kind": "rust",
   "main": "xray-connect",

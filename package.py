@@ -4,7 +4,7 @@ import gzip, hashlib, io, json, os, stat, struct, subprocess, tarfile, zipfile
 from pathlib import Path
 root=Path(__file__).resolve().parent
 out=root/'dist';out.mkdir(exist_ok=True)
-sources=['.gitignore','smoke_process.py','smoke_beta.py','BETA-QA.md','pool.go','pool_test.go','diagnostics.go','diagnostics_test.go','fast.go','fast_test.go','trust.go','trust_test.go','xhttp.go','xhttp_test.go','engine.go','profile.go','main.go','main_test.go','go.mod','go.sum','plugin.json','README.md','LICENSE','build.sh','package.py']
+sources=['.gitignore','smoke_process.py','smoke_beta.py','BETA-QA.md','CHANGELOG.md','RELEASE-NOTES.md','SECURITY.md','pool.go','pool_test.go','diagnostics.go','diagnostics_test.go','fast.go','fast_test.go','trust.go','trust_test.go','xhttp.go','xhttp_test.go','engine.go','profile.go','main.go','main_test.go','go.mod','go.sum','plugin.json','README.md','LICENSE','build.sh','package.py']
 assert (root/'vendor/modules.txt').is_file(), 'run go mod vendor first'
 vendor=[p for p in (root/'vendor').rglob('*') if p.is_file()]
 licenses=[p for p in vendor if p.name.upper().startswith(('COPYING','LICENSE','NOTICE','COPYRIGHT','PATENTS'))]

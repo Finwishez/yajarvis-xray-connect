@@ -365,6 +365,11 @@ func checkNode(ctx context.Context, index int, password string) (good int) {
 // Single serialized controller protects pool state. Network and health checks are bounded
 // background jobs. The active route swaps atomically; established traffic is not rerouted.
 type poolApp struct {
+	lastRescuedID   string
+	linkDown        bool
+	lastLinkRebuild time.Time
+	nextRescue      time.Time
+	rescueCursor    int
 	nextBatchAt     time.Time
 	wrapPending     bool
 	fastProbe       func(context.Context, int, string) latency
@@ -480,6 +485,8 @@ func startPool(nodes []candidate, pass, probe string) (*core.Instance, *poolRout
 	return s, r, nil
 }
 func (a *poolApp) halt() {
+	a.linkDown = false
+	a.lastRescuedID = ""
 	a.cancelDiagnostic()
 	a.cancelRanking()
 	a.manualPreferred = ""
@@ -768,6 +775,84 @@ func (a *poolApp) cycle() {
 	}
 	a.observe(idx, good, a.clock())
 }
+
+// All functions except watchLink are called with mu held. A down edge
+// invalidates in-flight observations and closes only the main data route. The
+// loopback listener stays available, but cannot select a direct outbound.
+func (a *poolApp) markLinkDown() {
+	if !a.s.Auto || !a.s.Enabled {
+		return
+	}
+	if !a.linkDown {
+		a.linkDown = true
+		a.choose(-1)
+		a.cancelRanking()
+		a.cancelDiagnostic()
+		a.generation++
+		a.fastMetrics = nil
+		a.probeReports = nil
+		a.s.resetRanking()
+		a.diag.tcp = nil
+		a.diag.services = nil
+		a.diag.serviceNode = ""
+		for i := range a.health {
+			a.health[i] = nodeHealth{}
+		}
+		a.lastFast = time.Time{}
+		a.lastStandby = time.Time{}
+		a.nextRescue = time.Time{}
+		a.nextBatchAt = time.Time{}
+		a.wrapPending = false
+		a.rescueCursor = 0
+	}
+	a.status = "Нет локальной IPv4-сети; выход закрыт до новой проверки"
+}
+func (a *poolApp) recoverLink() bool {
+	if !a.linkDown {
+		return true
+	}
+	// Fresh local address after network loss: recreate only our own Xray
+	// instance to resolve its peers again. Limit rebuilds on flapping links.
+	now := a.clock()
+	if !a.lastLinkRebuild.IsZero() && now.Sub(a.lastLinkRebuild) < 10*time.Second {
+		a.status = "IPv4 восстановлен; ждём устойчивого соединения перед проверкой"
+		return false
+	}
+	a.linkDown = false
+	a.lastLinkRebuild = now
+	a.lastReResolve = now
+	s := clonePool(a.s)
+	a.halt()
+	if err := a.apply(s); err != nil {
+		a.status = err.Error()
+		a.linkDown = true
+		return false
+	}
+	return a.router != nil
+}
+
+// Observe local link independently of HTTPS work, which can span several
+// ticks. This performs only a local route/interface query, not an Internet ping.
+func (a *poolApp) watchLink() {
+	t := time.NewTicker(time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-a.done:
+			return
+		case <-t.C:
+		}
+		a.mu.Lock()
+		if a.s.Auto && a.s.Enabled && !stopped(a.done) {
+			if !a.online() {
+				a.markLinkDown()
+			} else if a.linkDown {
+				a.signal()
+			}
+		}
+		a.mu.Unlock()
+	}
+}
 func (a *poolApp) loop() {
 	t := time.NewTicker(5 * time.Second)
 	defer t.Stop()
@@ -780,8 +865,15 @@ func (a *poolApp) loop() {
 		case <-t.C:
 		}
 		a.mu.Lock()
+		if stopped(a.done) {
+			a.mu.Unlock()
+			return
+		}
 		nodes, _ := a.s.nodes()
-		if a.router == nil && a.s.Enabled && a.s.Password != "" && len(nodes) > 0 && a.online() && !a.pendingRefresh {
+		if a.linkDown && a.s.Auto && a.s.Enabled && a.online() && !a.pendingRefresh {
+			a.recoverLink()
+		}
+		if !a.linkDown && a.router == nil && a.s.Enabled && a.s.Password != "" && len(nodes) > 0 && a.online() && !a.pendingRefresh {
 			if e := a.apply(a.s); e != nil {
 				a.status = e.Error()
 			}
@@ -827,7 +919,7 @@ func (a *poolApp) loop() {
 				}
 			}
 		}
-		if a.s.Auto && a.s.Enabled && len(nodes) > 0 && a.online() && !a.pendingRefresh && !a.diag.running && a.rankCancel == nil && !a.s.rankingValid(a.clock()) {
+		if !a.linkDown && a.s.Auto && a.s.Enabled && len(nodes) > 0 && a.online() && !a.pendingRefresh && !a.diag.running && a.rankCancel == nil && !a.s.rankingValid(a.clock()) {
 			gen := a.generation
 			state := clonePool(a.s)
 			a.pendingRefresh = true
@@ -1397,6 +1489,7 @@ func runPool(r io.Reader, w io.Writer, a *poolApp) error {
 				return e
 			}
 			go a.boot()
+			go a.watchLink()
 			go a.loop()
 			continue
 		case "shutdown":
